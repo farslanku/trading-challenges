@@ -10,8 +10,8 @@
 //    hot working set (~250 KB per side) stays in L2.
 //  - The best price is cached; when the best level empties, the next best is
 //    found with 4 clz/ctz instructions.
-//  - Orders live in an open-addressing hash table (linear probing, backward-
-//    shift deletion, no tombstones) keyed by the full 64-bit ID. The hash keeps
+//  - Orders live in an open-addressing Robin Hood hash table (backward-shift
+//    deletion, no tombstones, early exit) keyed by the full 64-bit ID. The hash keeps
 //    sequential IDs adjacent (cache friendly) while folding high bits in so IDs
 //    sharing low bits do not pile up.
 //  - All memory is one block, zeroed in the constructor (outside the timed
@@ -129,11 +129,24 @@ private:
 };
 
 inline void OrderBook::add_order(uint64_t id, int side, int64_t price, int64_t /*quantity*/) {
+    // Robin Hood insert: entries stay ordered by probe distance, which lets
+    // lookups and deletions stop early.
     Slot* slots = st_->slots;
     uint64_t i = home(id);
-    while (slots[i].val != 0) i = (i + 1) & kHashMask;
-    slots[i].key = id;
-    slots[i].val = ((uint32_t)price << 1) | (uint32_t)side;
+    Slot cur{id, ((uint32_t)price << 1) | (uint32_t)side, 0};
+    uint64_t d = 0;
+    while (slots[i].val != 0) {
+        const uint64_t sd = (i - home(slots[i].key)) & kHashMask;
+        if (sd < d) {
+            Slot t = slots[i];
+            slots[i] = cur;
+            cur = t;
+            d = sd;
+        }
+        i = (i + 1) & kHashMask;
+        ++d;
+    }
+    slots[i] = cur;
 
     const uint32_t p = (uint32_t)price;
     Side& s = st_->side[side];
@@ -160,23 +173,21 @@ inline void OrderBook::cancel_order(uint64_t id) {
     Slot* slots = st_->slots;
     uint64_t i = home(id);
     uint32_t val;
-    for (;;) {
+    for (uint64_t d = 0;; ++d) {
         val = slots[i].val;
-        if (val == 0) return;                 // not found
+        if (val == 0) return;                                          // not found
         if (slots[i].key == id) break;
+        if (((i - home(slots[i].key)) & kHashMask) < d) return;        // passed where it would be
         i = (i + 1) & kHashMask;
     }
 
-    // Backward-shift deletion keeps probe chains tombstone-free.
-    uint64_t j = i;
+    // Backward-shift deletion: pull the following entries back one slot,
+    // stopping at an empty slot or at an entry already in its home slot.
     for (;;) {
-        j = (j + 1) & kHashMask;
-        if (slots[j].val == 0) break;
-        uint64_t k = home(slots[j].key);
-        if (((j - k) & kHashMask) >= ((j - i) & kHashMask)) {
-            slots[i] = slots[j];
-            i = j;
-        }
+        const uint64_t j = (i + 1) & kHashMask;
+        if (slots[j].val == 0 || home(slots[j].key) == j) break;
+        slots[i] = slots[j];
+        i = j;
     }
     slots[i].val = 0;
 

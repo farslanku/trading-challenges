@@ -1,0 +1,173 @@
+#pragma once
+// Challenge 01: Best Price Tracker
+//
+// Design
+//  - Prices are bounded ([1, 1'000'000]), so each side keeps a flat array of
+//    order counts per price plus a 4-level bitset (64-ary) of non-empty
+//    levels. The best price is cached; when the best level empties, the next
+//    best is found with 4 clz/ctz instructions.
+//  - Orders live in an open-addressing hash table (linear probing, backward-
+//    shift deletion, no tombstones) keyed by the full 64-bit ID. The hash keeps
+//    sequential IDs adjacent (cache friendly) while folding high bits in so IDs
+//    sharing low bits do not pile up.
+//  - All memory is one block, zeroed in the constructor (outside the timed
+//    window) so no page faults happen during operations. Blocks are recycled
+//    between instances to keep setup cheap.
+//  - Hot paths are defined inline here so they inline into the caller.
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+namespace hftu {
+
+class OrderBook {
+public:
+    OrderBook();
+    ~OrderBook();
+    OrderBook(const OrderBook&) = delete;
+    OrderBook& operator=(const OrderBook&) = delete;
+
+    // Add a new order. side: 0=buy(bid), 1=sell(ask)
+    inline void add_order(uint64_t id, int side, int64_t price, int64_t quantity);
+
+    // Cancel an order by ID. No-op if ID doesn't exist.
+    inline void cancel_order(uint64_t id);
+
+    // Return highest bid price, or 0 if no bids.
+    int64_t best_bid() const { return best_bid_; }
+
+    // Return lowest ask price, or 0 if no asks.
+    int64_t best_ask() const { return best_ask_ == kNoAsk ? 0 : best_ask_; }
+
+private:
+    static constexpr uint32_t kHashBits = 21;                 // 2M slots, load <= 0.5 at 1M orders
+    static constexpr uint64_t kHashSize = 1ULL << kHashBits;
+    static constexpr uint64_t kHashMask = kHashSize - 1;
+    static constexpr uint32_t kMaxPrice = 1'000'000;
+    static constexpr uint32_t kL0Words = (kMaxPrice + 1 + 63) / 64;  // 15626
+    static constexpr uint32_t kL1Words = (kL0Words + 63) / 64;      // 245
+    static constexpr uint32_t kL2Words = (kL1Words + 63) / 64;      // 4
+    static constexpr int64_t kNoAsk = INT64_MAX;
+
+    struct Slot {
+        uint64_t key;
+        uint32_t val;   // (price << 1) | side; 0 = empty (price >= 1)
+        uint32_t pad;
+    };
+
+    struct Side {
+        uint64_t l3;
+        uint64_t l2[kL2Words];
+        uint64_t l1[kL1Words];
+        uint64_t l0[kL0Words];
+        uint32_t cnt[kL0Words * 64];
+    };
+
+    struct Storage {
+        Slot slots[kHashSize];
+        Side side[2];
+    };
+
+    static uint64_t home(uint64_t id) {
+        return (id ^ (id >> kHashBits) ^ (id >> (2 * kHashBits))) & kHashMask;
+    }
+
+    static void set_bit(Side& s, uint32_t p) {
+        s.l0[p >> 6] |= 1ULL << (p & 63);
+        s.l1[p >> 12] |= 1ULL << ((p >> 6) & 63);
+        s.l2[p >> 18] |= 1ULL << ((p >> 12) & 63);
+        s.l3 |= 1ULL << (p >> 18);
+    }
+
+    static void clear_bit(Side& s, uint32_t p) {
+        if ((s.l0[p >> 6] &= ~(1ULL << (p & 63))) != 0) return;
+        if ((s.l1[p >> 12] &= ~(1ULL << ((p >> 6) & 63))) != 0) return;
+        if ((s.l2[p >> 18] &= ~(1ULL << ((p >> 12) & 63))) != 0) return;
+        s.l3 &= ~(1ULL << (p >> 18));
+    }
+
+    static int64_t highest(const Side& s) {
+        if (!s.l3) return 0;
+        uint32_t i = 63 - __builtin_clzll(s.l3);
+        i = (i << 6) | (63 - __builtin_clzll(s.l2[i]));
+        i = (i << 6) | (63 - __builtin_clzll(s.l1[i]));
+        return (int64_t)((i << 6) | (63 - __builtin_clzll(s.l0[i])));
+    }
+
+    static int64_t lowest(const Side& s) {
+        if (!s.l3) return kNoAsk;
+        uint32_t i = __builtin_ctzll(s.l3);
+        i = (i << 6) | __builtin_ctzll(s.l2[i]);
+        i = (i << 6) | __builtin_ctzll(s.l1[i]);
+        return (int64_t)((i << 6) | __builtin_ctzll(s.l0[i]));
+    }
+
+    Storage* st_;
+    int64_t best_bid_ = 0;
+    int64_t best_ask_ = kNoAsk;
+
+    static Storage* acquire();
+    static void release(Storage*);
+};
+
+inline void OrderBook::add_order(uint64_t id, int side, int64_t price, int64_t /*quantity*/) {
+    Slot* slots = st_->slots;
+    uint64_t i = home(id);
+    while (slots[i].val != 0) i = (i + 1) & kHashMask;
+    slots[i].key = id;
+    slots[i].val = ((uint32_t)price << 1) | (uint32_t)side;
+
+    Side& s = st_->side[side];
+    if (s.cnt[price]++ == 0) set_bit(s, (uint32_t)price);
+
+    if (side == 0) {
+        if (price > best_bid_) best_bid_ = price;
+    } else {
+        if (price < best_ask_) best_ask_ = price;
+    }
+}
+
+inline void OrderBook::cancel_order(uint64_t id) {
+    Slot* slots = st_->slots;
+    uint64_t i = home(id);
+    uint32_t val;
+    for (;;) {
+        val = slots[i].val;
+        if (val == 0) return;                 // not found
+        if (slots[i].key == id) break;
+        i = (i + 1) & kHashMask;
+    }
+
+    // Backward-shift deletion keeps probe chains tombstone-free.
+    uint64_t j = i;
+    for (;;) {
+        j = (j + 1) & kHashMask;
+        if (slots[j].val == 0) break;
+        uint64_t k = home(slots[j].key);
+        if (((j - k) & kHashMask) >= ((j - i) & kHashMask)) {
+            slots[i] = slots[j];
+            i = j;
+        }
+    }
+    slots[i].val = 0;
+
+    const uint32_t side = val & 1;
+    const uint32_t price = val >> 1;
+    Side& s = st_->side[side];
+    if (--s.cnt[price] != 0) return;
+    clear_bit(s, price);
+    if (side == 0) {
+        if ((int64_t)price == best_bid_) best_bid_ = highest(s);
+    } else {
+        if ((int64_t)price == best_ask_) best_ask_ = lowest(s);
+    }
+}
+
+} // namespace hftu

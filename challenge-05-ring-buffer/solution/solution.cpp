@@ -1,34 +1,29 @@
-// Challenge 05: Ring Buffer (SPSC) — Skeleton Implementation
-// This is a correct but slow mutex-based reference. You can do MUCH better!
+// Challenge 05: Ring Buffer (SPSC)
+// Hot paths are inline in solution.h; this file only manages storage.
 
 #include "solution.h"
 
+#include <cstdlib>
+#include <new>
+
 namespace hftu {
 
-RingBuffer::RingBuffer(size_t capacity)
-    : buf_(capacity), capacity_(capacity) {}
-
-bool RingBuffer::push(const Message& msg) {
-    std::lock_guard<std::mutex> lock(mtx_);
-    if (count_ == capacity_) return false;
-    buf_[tail_] = msg;
-    tail_ = (tail_ + 1) % capacity_;
-    ++count_;
-    return true;
+RingBuffer::RingBuffer(size_t capacity) {
+    if (capacity == 0) capacity = 1;
+    void* p = std::aligned_alloc(kLine, capacity * sizeof(Slot));
+    if (!p) throw std::bad_alloc();
+    Slot* slots = static_cast<Slot*>(p);
+    for (size_t i = 0; i < capacity; ++i) {
+        std::memset(&slots[i].msg, 0, sizeof(Message));
+        slots[i].seq.store(0, std::memory_order_relaxed);   // never equals position + 1
+        slots[i].pad = 0;
+    }
+    p_slots_ = c_slots_ = slots;
+    p_mask_ = c_mask_ = capacity - 1;
+    p_cap_ = capacity;
+    std::atomic_thread_fence(std::memory_order_release);
 }
 
-bool RingBuffer::pop(Message& out) {
-    std::lock_guard<std::mutex> lock(mtx_);
-    if (count_ == 0) return false;
-    out = buf_[head_];
-    head_ = (head_ + 1) % capacity_;
-    --count_;
-    return true;
-}
-
-size_t RingBuffer::size() const {
-    std::lock_guard<std::mutex> lock(mtx_);
-    return count_;
-}
+RingBuffer::~RingBuffer() { std::free(p_slots_); }
 
 } // namespace hftu

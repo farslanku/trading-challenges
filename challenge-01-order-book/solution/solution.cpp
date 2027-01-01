@@ -1,46 +1,38 @@
-// Challenge 01: Order Book — Skeleton Implementation
-// This is a naive reference. You can do much better!
+// Challenge 01: Best Price Tracker
+// Hot paths are inline in solution.h; this file only manages storage.
 
 #include "solution.h"
 
 namespace hftu {
 
-void OrderBook::add_order(uint64_t id, int side, int64_t price, int64_t quantity) {
-    orders_[id] = {side, price, quantity};
-    if (side == 0) {
-        bids_[price] += quantity;
-    } else {
-        asks_[price] += quantity;
+namespace {
+constexpr size_t kAlign = 2 * 1024 * 1024;  // huge-page friendly
+void* g_spare = nullptr;                    // one recycled block between instances
+}
+
+OrderBook::Storage* OrderBook::acquire() {
+    constexpr size_t bytes = (sizeof(Storage) + kAlign - 1) / kAlign * kAlign;
+    void* p = g_spare;
+    g_spare = nullptr;
+    if (!p) {
+        p = std::aligned_alloc(kAlign, bytes);
+        if (!p) throw std::bad_alloc();
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        madvise(p, bytes, MADV_HUGEPAGE);
+#endif
     }
+    // Zero (and fault in) everything now, outside any timed region.
+    std::memset(p, 0, sizeof(Storage));
+    return static_cast<Storage*>(p);
 }
 
-void OrderBook::cancel_order(uint64_t id) {
-    auto it = orders_.find(id);
-    if (it == orders_.end()) return;
-
-    auto& order = it->second;
-    if (order.side == 0) {
-        auto bit = bids_.find(order.price);
-        if (bit != bids_.end()) {
-            bit->second -= order.quantity;
-            if (bit->second <= 0) bids_.erase(bit);
-        }
-    } else {
-        auto ait = asks_.find(order.price);
-        if (ait != asks_.end()) {
-            ait->second -= order.quantity;
-            if (ait->second <= 0) asks_.erase(ait);
-        }
-    }
-    orders_.erase(it);
+void OrderBook::release(Storage* s) {
+    if (!g_spare) g_spare = s;
+    else std::free(s);
 }
 
-int64_t OrderBook::best_bid() const {
-    return bids_.empty() ? 0 : bids_.begin()->first;
-}
+OrderBook::OrderBook() : st_(acquire()) {}
 
-int64_t OrderBook::best_ask() const {
-    return asks_.empty() ? 0 : asks_.begin()->first;
-}
+OrderBook::~OrderBook() { release(st_); }
 
 } // namespace hftu

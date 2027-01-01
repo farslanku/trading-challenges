@@ -14,16 +14,24 @@ OrderBook::Storage* OrderBook::acquire() {
     constexpr size_t bytes = (sizeof(Storage) + kAlign - 1) / kAlign * kAlign;
     void* p = g_spare;
     g_spare = nullptr;
-    if (!p) {
+    const bool fresh = (p == nullptr);
+    if (fresh) {
         p = std::aligned_alloc(kAlign, bytes);
         if (!p) throw std::bad_alloc();
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         madvise(p, bytes, MADV_HUGEPAGE);
 #endif
     }
-    // Zero (and fault in) everything now, outside any timed region.
-    std::memset(p, 0, sizeof(Storage));
-    return static_cast<Storage*>(p);
+    Storage* st = static_cast<Storage*>(p);
+    if (fresh) {
+        // Fault in the per-price counts once; they never need re-zeroing.
+        std::memset(st->counts, 0, sizeof(st->counts));
+    }
+    // Zero the hash table, then the bitsets last so the hottest data is still
+    // in cache when the timed loop starts. All outside any timed region.
+    std::memset(st->slots, 0, sizeof(st->slots));
+    std::memset(st->side, 0, sizeof(st->side));
+    return st;
 }
 
 void OrderBook::release(Storage* s) {

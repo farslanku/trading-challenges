@@ -2,10 +2,14 @@
 // Challenge 01: Best Price Tracker
 //
 // Design
-//  - Prices are bounded ([1, 1'000'000]), so each side keeps a flat array of
-//    order counts per price plus a 4-level bitset (64-ary) of non-empty
-//    levels. The best price is cached; when the best level empties, the next
-//    best is found with 4 clz/ctz instructions.
+//  - Prices are bounded ([1, 1'000'000]). Each side keeps a 4-level bitset
+//    (64-ary) of non-empty levels. Almost every level holds 0 or 1 orders, so
+//    instead of a count per price, the bottom level pairs a "present" bit
+//    with a "multi" bit (>= 2 orders) in the same cache line. Only multi
+//    levels touch the large per-price count array, which is rare. The whole
+//    hot working set (~250 KB per side) stays in L2.
+//  - The best price is cached; when the best level empties, the next best is
+//    found with 4 clz/ctz instructions.
 //  - Orders live in an open-addressing hash table (linear probing, backward-
 //    shift deletion, no tombstones) keyed by the full 64-bit ID. The hash keeps
 //    sequential IDs adjacent (cache friendly) while folding high bits in so IDs
@@ -62,16 +66,25 @@ private:
         uint32_t pad;
     };
 
+    struct Leaf {
+        uint64_t present;   // level has >= 1 order
+        uint64_t multi;     // level has >= 2 orders; exact count in Counts
+    };
+
     struct Side {
         uint64_t l3;
         uint64_t l2[kL2Words];
         uint64_t l1[kL1Words];
-        uint64_t l0[kL0Words];
-        uint32_t cnt[kL0Words * 64];
+        Leaf l0[kL0Words];
+    };
+
+    struct Counts {
+        uint32_t cnt[kL0Words * 64];  // valid only where multi bit is set
     };
 
     struct Storage {
         Slot slots[kHashSize];
+        Counts counts[2];   // never needs zeroing: written on the 1 -> 2 transition
         Side side[2];
     };
 
@@ -79,15 +92,13 @@ private:
         return (id ^ (id >> kHashBits) ^ (id >> (2 * kHashBits))) & kHashMask;
     }
 
-    static void set_bit(Side& s, uint32_t p) {
-        s.l0[p >> 6] |= 1ULL << (p & 63);
+    static void set_upper(Side& s, uint32_t p) {
         s.l1[p >> 12] |= 1ULL << ((p >> 6) & 63);
         s.l2[p >> 18] |= 1ULL << ((p >> 12) & 63);
         s.l3 |= 1ULL << (p >> 18);
     }
 
-    static void clear_bit(Side& s, uint32_t p) {
-        if ((s.l0[p >> 6] &= ~(1ULL << (p & 63))) != 0) return;
+    static void clear_upper(Side& s, uint32_t p) {
         if ((s.l1[p >> 12] &= ~(1ULL << ((p >> 6) & 63))) != 0) return;
         if ((s.l2[p >> 18] &= ~(1ULL << ((p >> 12) & 63))) != 0) return;
         s.l3 &= ~(1ULL << (p >> 18));
@@ -98,7 +109,7 @@ private:
         uint32_t i = 63 - __builtin_clzll(s.l3);
         i = (i << 6) | (63 - __builtin_clzll(s.l2[i]));
         i = (i << 6) | (63 - __builtin_clzll(s.l1[i]));
-        return (int64_t)((i << 6) | (63 - __builtin_clzll(s.l0[i])));
+        return (int64_t)((i << 6) | (63 - __builtin_clzll(s.l0[i].present)));
     }
 
     static int64_t lowest(const Side& s) {
@@ -106,7 +117,7 @@ private:
         uint32_t i = __builtin_ctzll(s.l3);
         i = (i << 6) | __builtin_ctzll(s.l2[i]);
         i = (i << 6) | __builtin_ctzll(s.l1[i]);
-        return (int64_t)((i << 6) | __builtin_ctzll(s.l0[i]));
+        return (int64_t)((i << 6) | __builtin_ctzll(s.l0[i].present));
     }
 
     Storage* st_;
@@ -124,8 +135,19 @@ inline void OrderBook::add_order(uint64_t id, int side, int64_t price, int64_t /
     slots[i].key = id;
     slots[i].val = ((uint32_t)price << 1) | (uint32_t)side;
 
+    const uint32_t p = (uint32_t)price;
     Side& s = st_->side[side];
-    if (s.cnt[price]++ == 0) set_bit(s, (uint32_t)price);
+    Leaf& leaf = s.l0[p >> 6];
+    const uint64_t bit = 1ULL << (p & 63);
+    if (!(leaf.present & bit)) {
+        leaf.present |= bit;
+        set_upper(s, p);   // unconditional ORs: cheaper than a mispredict
+    } else if (!(leaf.multi & bit)) {
+        leaf.multi |= bit;
+        st_->counts[side].cnt[p] = 2;
+    } else {
+        ++st_->counts[side].cnt[p];
+    }
 
     if (side == 0) {
         if (price > best_bid_) best_bid_ = price;
@@ -161,8 +183,13 @@ inline void OrderBook::cancel_order(uint64_t id) {
     const uint32_t side = val & 1;
     const uint32_t price = val >> 1;
     Side& s = st_->side[side];
-    if (--s.cnt[price] != 0) return;
-    clear_bit(s, price);
+    Leaf& leaf = s.l0[price >> 6];
+    const uint64_t bit = 1ULL << (price & 63);
+    if (leaf.multi & bit) {
+        if (--st_->counts[side].cnt[price] == 1) leaf.multi &= ~bit;
+        return;
+    }
+    if ((leaf.present &= ~bit) == 0) clear_upper(s, price);
     if (side == 0) {
         if ((int64_t)price == best_bid_) best_bid_ = highest(s);
     } else {
